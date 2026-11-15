@@ -1289,8 +1289,11 @@ static void savevm_release_zero(RAMBlock *rb, uint64_t offset)
     savevm_release.zero_len += TARGET_PAGE_SIZE;
 }
 
+static void save_hole_reset(void);
+
 void ram_savevm_release_begin(QEMUFile *f)
 {
+    save_hole_reset();
     memset(&savevm_release, 0, sizeof(savevm_release));
     savevm_release.on = true;
     qemu_file_set_release_ram(f, savevm_release_written);
@@ -1312,6 +1315,82 @@ void ram_release_page(const char *rbname, uint64_t offset)
     ram_discard_range(rbname, offset, TARGET_PAGE_SIZE);
 }
 
+/*
+ * A read fault on a hole of a shared memfd (the guest's RAM here) allocates
+ * the page, so buffer_is_zero() on every page of a 7 GiB guest that used
+ * 3 GiB populated all 7. While the machine is stopped (a savevm) the file's
+ * holes cannot change under us: ask the file which ranges have pages
+ * (SEEK_DATA / SEEK_HOLE), and call a page in a hole zero without reading it.
+ * The last answers are kept, so a long run costs one lseek.
+ */
+static struct {
+    RAMBlock *block;
+    uint64_t hole_start, hole_end;      /* block offsets, empty if equal */
+    uint64_t data_start, data_end;
+} save_hole;
+
+static void save_hole_reset(void)
+{
+    memset(&save_hole, 0, sizeof(save_hole));
+}
+
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+static bool save_page_is_hole(RAMBlock *rb, ram_addr_t offset)
+{
+    uint64_t end = offset + TARGET_PAGE_SIZE;
+    off_t r;
+    uint64_t d, h;
+
+    if (runstate_is_running() || rb->fd < 0 || !qemu_ram_is_shared(rb)) {
+        return false;
+    }
+    if (rb == save_hole.block) {
+        if (offset >= save_hole.hole_start && end <= save_hole.hole_end) {
+            return true;
+        }
+        if (offset >= save_hole.data_start && end <= save_hole.data_end) {
+            return false;
+        }
+    } else {
+        save_hole_reset();
+        save_hole.block = rb;
+    }
+
+    r = lseek(rb->fd, rb->fd_offset + offset, SEEK_DATA);
+    if (r < 0) {
+        if (errno != ENXIO) {
+            return false;
+        }
+        d = rb->used_length;
+    } else {
+        d = (uint64_t)r - rb->fd_offset;
+    }
+    d = MIN(d, rb->used_length);
+    if (d > offset) {
+        save_hole.hole_start = offset;
+        save_hole.hole_end = d;
+        save_hole.data_start = save_hole.data_end = 0;
+        return end <= d;
+    }
+
+    r = lseek(rb->fd, rb->fd_offset + offset, SEEK_HOLE);
+    h = r < 0 ? 0 : (uint64_t)r - rb->fd_offset;
+    if (h <= offset) {
+        h = end;
+    }
+    h = MIN(h, rb->used_length);
+    save_hole.data_start = offset;
+    save_hole.data_end = h;
+    save_hole.hole_start = save_hole.hole_end = 0;
+    return false;
+}
+#else
+static bool save_page_is_hole(RAMBlock *rb, ram_addr_t offset)
+{
+    return false;
+}
+#endif
+
 /**
  * save_zero_page: send the zero page to the stream
  *
@@ -1332,7 +1411,8 @@ static int save_zero_page(RAMState *rs, PageSearchStatus *pss,
         return 0;
     }
 
-    if (!buffer_is_zero(p, TARGET_PAGE_SIZE)) {
+    if (!save_page_is_hole(pss->block, offset) &&
+        !buffer_is_zero(p, TARGET_PAGE_SIZE)) {
         return 0;
     }
 
@@ -2572,6 +2652,8 @@ static void ram_save_cleanup(void *opaque)
 {
     RAMState **rsp = opaque;
 
+    save_hole_reset();
+
     /* We don't use dirty log with background snapshots */
     if (!migrate_background_snapshot()) {
         /* caller have hold BQL or is in a bh, so there is
@@ -3233,6 +3315,7 @@ static int ram_save_setup(QEMUFile *f, void *opaque, Error **errp)
 
     assert(!migration_in_colo_state());
 
+    save_hole_reset();
     if (ram_init_all(rsp, errp) != 0) {
         return -1;
     }
@@ -3747,6 +3830,133 @@ void ram_handle_zero(void *host, uint64_t size)
 {
     if (!buffer_is_zero(host, size)) {
         memset(host, 0, size);
+    }
+}
+
+/*
+ * Loading zero pages into a shared memfd (the guest's RAM here): the
+ * buffer_is_zero() in ram_handle_zero() is a read, and a read fault on a hole
+ * of the file allocates the page, so a load of a 7 GiB guest that used 3 GiB
+ * populated all 7. Zero records are gathered in runs; a run whose file range
+ * has no pages is left alone (a hole reads as zero), and one with pages is
+ * punched out, so no hole is read. Only ram_load_precopy() uses this.
+ */
+static struct {
+    RAMBlock *block;                    /* the pending run of zero pages */
+    uint64_t start, len;                /* block offsets, bytes */
+    RAMBlock *hole_block;               /* a range that had no pages */
+    uint64_t hole_start, hole_end;      /* and was not written since */
+    bool failed;                        /* a discard failed: zero by hand */
+} load_zero;
+
+static bool load_zero_run_ok(RAMBlock *rb)
+{
+#ifdef SEEK_DATA
+    return !migrate_colo() && rb->fd >= 0 && qemu_ram_is_shared(rb);
+#else
+    return false;
+#endif
+}
+
+static void load_zero_flush(void)
+{
+#ifdef SEEK_DATA
+    RAMBlock *rb = load_zero.block;
+    uint64_t s = load_zero.start;
+    uint64_t e = s + load_zero.len;
+    uint64_t a, b, d;
+    off_t r;
+
+    if (!load_zero.len) {
+        return;
+    }
+    load_zero.len = 0;
+
+    if (rb == load_zero.hole_block && s >= load_zero.hole_start &&
+        e <= load_zero.hole_end) {
+        return;
+    }
+
+    r = lseek(rb->fd, rb->fd_offset + s, SEEK_DATA);
+    if (r < 0) {
+        d = errno == ENXIO ? rb->used_length : s;
+    } else {
+        d = (uint64_t)r - rb->fd_offset;
+    }
+    d = MIN(d, rb->used_length);
+    if (d >= e) {
+        load_zero.hole_block = rb;
+        load_zero.hole_start = s;
+        load_zero.hole_end = d;
+        return;
+    }
+
+    /* Whole host pages are punched, the edges of a run are zeroed */
+    a = ROUND_UP(s, rb->page_size);
+    b = ROUND_DOWN(e, rb->page_size);
+    if (b <= a) {
+        ram_handle_zero(rb->host + s, e - s);
+        return;
+    }
+    if (a > s) {
+        ram_handle_zero(rb->host + s, a - s);
+    }
+    if (!load_zero.failed) {
+        /* Outside a monitor, as savevm_release_range(): HMP's loadvm */
+        Monitor *mon = monitor_set_cur(qemu_coroutine_self(), NULL);
+
+        if (ram_block_discard_range(rb, a, b - a)) {
+            warn_report("loadvm: zero pages of %s+0x%" PRIx64
+                        " are written by hand from here", rb->idstr, a);
+            load_zero.failed = true;
+        }
+        monitor_set_cur(qemu_coroutine_self(), mon);
+    }
+    if (load_zero.failed) {
+        ram_handle_zero(rb->host + a, b - a);
+    }
+    if (e > b) {
+        ram_handle_zero(rb->host + b, e - b);
+    }
+#endif
+}
+
+/* A zero record for the page at @offset of @rb */
+static void load_zero_page(RAMBlock *rb, uint64_t offset, void *host)
+{
+    if (!load_zero_run_ok(rb)) {
+        ram_handle_zero(host, TARGET_PAGE_SIZE);
+        return;
+    }
+    if (load_zero.len &&
+        (rb != load_zero.block || offset != load_zero.start + load_zero.len)) {
+        load_zero_flush();
+    }
+    if (!load_zero.len) {
+        load_zero.block = rb;
+        load_zero.start = offset;
+    }
+    load_zero.len += TARGET_PAGE_SIZE;
+}
+
+/*
+ * A page of data is about to be written at @offset: the host pages it touches
+ * are no longer holes.
+ */
+static void load_zero_written(RAMBlock *rb, uint64_t offset)
+{
+    uint64_t ws, we;
+
+    if (rb != load_zero.hole_block) {
+        return;
+    }
+    ws = ROUND_DOWN(offset, rb->page_size);
+    we = ROUND_UP(offset + TARGET_PAGE_SIZE, rb->page_size);
+    if (ws < load_zero.hole_end && we > load_zero.hole_start) {
+        load_zero.hole_start = we;
+        if (load_zero.hole_start >= load_zero.hole_end) {
+            load_zero.hole_block = NULL;
+        }
     }
 }
 
@@ -4423,6 +4633,10 @@ static int ram_load_precopy(QEMUFile *f)
     MigrationIncomingState *mis = migration_incoming_get_current();
     int flags = 0, ret = 0, invalid_flags = 0, i = 0;
 
+    /* (a failed discard stays failed for the sections that follow) */
+    load_zero.len = 0;
+    load_zero.hole_block = NULL;
+
     if (migrate_mapped_ram()) {
         invalid_flags |= (RAM_SAVE_FLAG_HOOK | RAM_SAVE_FLAG_MULTIFD_FLUSH |
                           RAM_SAVE_FLAG_PAGE | RAM_SAVE_FLAG_XBZRLE |
@@ -4431,6 +4645,7 @@ static int ram_load_precopy(QEMUFile *f)
 
     while (!ret && !(flags & RAM_SAVE_FLAG_EOS)) {
         ram_addr_t addr;
+        RAMBlock *block = NULL;
         void *host = NULL, *host_bak = NULL;
         uint8_t ch;
 
@@ -4439,6 +4654,8 @@ static int ram_load_precopy(QEMUFile *f)
          * the main loop is expensive, so do it each some iterations
          */
         if ((i & 32767) == 0 && qemu_in_coroutine()) {
+            load_zero_flush();
+            load_zero.hole_block = NULL;
             aio_co_schedule(qemu_get_current_aio_context(),
                             qemu_coroutine_self());
             qemu_coroutine_yield();
@@ -4455,6 +4672,10 @@ static int ram_load_precopy(QEMUFile *f)
         flags = addr & ~TARGET_PAGE_MASK;
         addr &= TARGET_PAGE_MASK;
 
+        if (!(flags & RAM_SAVE_FLAG_ZERO)) {
+            load_zero_flush();
+        }
+
         if (flags & invalid_flags) {
             error_report("Unexpected RAM flags: %d", flags & invalid_flags);
 
@@ -4464,8 +4685,8 @@ static int ram_load_precopy(QEMUFile *f)
 
         if (flags & (RAM_SAVE_FLAG_ZERO | RAM_SAVE_FLAG_PAGE |
                      RAM_SAVE_FLAG_XBZRLE)) {
-            RAMBlock *block = ram_block_from_stream(mis, f, flags,
-                                                    RAM_CHANNEL_PRECOPY);
+            block = ram_block_from_stream(mis, f, flags,
+                                          RAM_CHANNEL_PRECOPY);
 
             host = host_from_ram_block_offset(block, addr);
             /*
@@ -4499,6 +4720,9 @@ static int ram_load_precopy(QEMUFile *f)
             if (!migration_incoming_in_colo_state()) {
                 ramblock_recv_bitmap_set(block, host);
             }
+            if (flags & (RAM_SAVE_FLAG_PAGE | RAM_SAVE_FLAG_XBZRLE)) {
+                load_zero_written(block, addr);
+            }
 
             trace_ram_load_loop(block->idstr, (uint64_t)addr, flags, host);
         }
@@ -4525,7 +4749,7 @@ static int ram_load_precopy(QEMUFile *f)
                 ret = -EINVAL;
                 break;
             }
-            ram_handle_zero(host, TARGET_PAGE_SIZE);
+            load_zero_page(block, addr, host);
             break;
 
         case RAM_SAVE_FLAG_PAGE:
@@ -4572,6 +4796,9 @@ static int ram_load_precopy(QEMUFile *f)
             memcpy(host_bak, host, TARGET_PAGE_SIZE);
         }
     }
+
+    load_zero_flush();
+    load_zero.hole_block = NULL;
 
     return ret;
 }
