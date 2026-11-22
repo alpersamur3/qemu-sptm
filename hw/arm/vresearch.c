@@ -192,6 +192,7 @@ struct VResearchState {
     bool                   amfi_lc_off;
     bool                   acm_stub;
     bool                   hfs_dp_stub;
+    bool                   nvram_rtc_offset;
     MemoryRegion           fb_ram;
     QemuConsole           *fb_con;
 };
@@ -576,6 +577,16 @@ static void hfs_dp_stub_set(Object *obj, bool val, Error **errp)
     VRESEARCH_MACHINE(obj)->hfs_dp_stub = val;
 }
 
+static bool nvram_rtc_offset_get(Object *obj, Error **errp)
+{
+    return VRESEARCH_MACHINE(obj)->nvram_rtc_offset;
+}
+
+static void nvram_rtc_offset_set(Object *obj, bool val, Error **errp)
+{
+    VRESEARCH_MACHINE(obj)->nvram_rtc_offset = val;
+}
+
 static bool fb_update(void *opaque)
 {
     VResearchState *s = opaque;
@@ -823,6 +834,102 @@ static void create_devices(VResearchState *s)
     create_pcie(s);
 }
 
+/*
+ * A cold boot starts with the device tree's NVRAM image (/chosen/nvram-proxy-data),
+ * which the device tree script makes with an empty 'common' partition: nothing
+ * saves what the guest writes (the kernel logs "Failed to sync NVRAM"), so every
+ * boot finds no com.apple.System.rtc-offset. AppleVirtualPlatformRTC logs "Failed
+ * to read AvpRtc NVRAM variable" for that, and timed, which reads the offset as
+ * zero, takes the RTC for reset ("Current RTC offset is zero. RTC reset likely.
+ * Cache invalid."): it drops its saved clock model and sets the time to the
+ * disk's last known time, the cache file's date, days behind when the disk was
+ * last used days ago. A network time fixes it later, when there is one.
+ *
+ * The AVP RTC's counter is the host's time (create_avp_rtc), so an offset of one
+ * microsecond is a calendar that is right, and a non-zero one is what timed wants
+ * to see. The value is only a seed: the guest replaces it when it sets the time.
+ *
+ * The image is CHRP: partitions of a signature byte, a checksum, a length in
+ * 16-byte units and a 12-byte name, the first one ('nvram', 0x20 bytes) holding
+ * the adler32 of the rest (from offset 0x14) at 0x10. 'common' holds
+ * "name=value\0" entries, a value's 0xff escapes (a zero run, or literal bytes)
+ * skipped over, and ends at the first empty entry. Left alone when the image is
+ * not that, when it has the variable already, or when it does not fit.
+ */
+#define NVRAM_RTC_OFFSET "com.apple.System.rtc-offset=0x1"
+
+static uint32_t nvram_adler32(const uint8_t *p, size_t len)
+{
+    uint32_t a = 1, b = 0;
+
+    while (len) {
+        size_t n = MIN(len, 5552);
+
+        len -= n;
+        while (n--) {
+            a += *p++;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    return (b << 16) | a;
+}
+
+static void nvram_seed_rtc_offset(struct dtree_node *chosen)
+{
+    static const char var[] = NVRAM_RTC_OFFSET;
+    uint8_t *img = chosen ? adt_get_prop_val(chosen, "nvram-proxy-data") : NULL;
+    size_t len = chosen ? adt_get_prop_len(chosen, "nvram-proxy-data") : 0;
+    size_t part = 0, body, end, p;
+
+    if (!img || len < 0x40 || img[0] != 0x5a || memcmp(img + 4, "nvram", 6)) {
+        return;
+    }
+    /* the 'common' partition */
+    while (part + 16 <= len) {
+        size_t plen = 16 * (size_t)lduw_le_p(img + part + 2);
+
+        if (!plen || plen > len - part) {
+            return;
+        }
+        if (img[part] == 0x70 && !memcmp(img + part + 4, "common", 7)) {
+            break;
+        }
+        part += plen;
+    }
+    if (part + 16 > len) {
+        return;
+    }
+    body = part + 16;
+    end = part + 16 * (size_t)lduw_le_p(img + part + 2);
+
+    /* walk the entries to the first empty one */
+    for (p = body; p < end && img[p]; ) {
+        size_t entry = p;
+
+        while (p < end && img[p]) {
+            if (img[p] == 0xff && p + 1 < end) {
+                p += 2 + ((img[p + 1] & 0x80) ? 0 : img[p + 1]);
+            } else {
+                p++;
+            }
+        }
+        if (p >= end) {
+            return;                         /* ran off the partition: not ours */
+        }
+        if (!strncmp((char *)img + entry, "com.apple.System.rtc-offset=", 28)) {
+            return;                         /* already there */
+        }
+        p++;                                /* the entry's NUL */
+    }
+    if (p + sizeof(var) + 1 > end) {
+        return;
+    }
+    memcpy(img + p, var, sizeof(var));      /* with its NUL; the next byte stays 0 */
+    stl_le_p(img + 0x10, nvram_adler32(img + 0x14, len - 0x14));
+}
+
 static void vresearch_init(MachineState *ms)
 {
     VResearchState *s = VRESEARCH_MACHINE(ms);
@@ -862,6 +969,10 @@ static void vresearch_init(MachineState *ms)
     info->dram_base = *dram_base;
     info->dram_size = *dram_size;
     info->has_mte = kc_uses_mte(info->bootkc_f.buf);
+
+    if (s->nvram_rtc_offset) {
+        nvram_seed_rtc_offset(chosen);
+    }
 
     /* Machine-wide, once: the framebuffer and the kernelcache patches. */
     setup_fb(s, dt_root);
@@ -1065,6 +1176,12 @@ static void vresearch_machine_class_init(ObjectClass *oc, const void *data)
         "'unavailable' (0xE00002C2) instead of blocking forever without a SEP, "
         "so SpringBoard's main thread stops hanging and draws the lock screen. "
         "Fabricates no credential/unlock; the device stays locked. Default off");
+    object_class_property_add_bool(oc, "nvram-rtc-offset", nvram_rtc_offset_get,
+                                   nvram_rtc_offset_set);
+    object_class_property_set_description(oc, "nvram-rtc-offset",
+        "Seed com.apple.System.rtc-offset in the device tree's NVRAM image if it "
+        "has none, so a cold boot keeps the host's time instead of iOS's last "
+        "known time (timed reads a missing offset as an RTC reset). Default on");
     object_class_property_add_bool(oc, "unauth-root", unauth_root_get, unauth_root_set);
     object_class_property_set_description(oc, "unauth-root",
         "Patch the kernel to boot from a root that isn't an authenticated "
@@ -1080,6 +1197,7 @@ static void vresearch_machine_class_init(ObjectClass *oc, const void *data)
 static void vresearch_instance_init(Object *obj)
 {
     MACHINE(obj)->loadvm_catch_up = true;
+    VRESEARCH_MACHINE(obj)->nvram_rtc_offset = true;
 }
 
 static const TypeInfo vresearch_machine_info = {
